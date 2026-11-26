@@ -20,10 +20,10 @@ TypeMetaBuilder<T> World::component()
     TypeMetaBuilder<T> builder(this);
     builder.component();
 
-    if constexpr (!std::is_default_constructible_v<T>)
-    {
-        builder.ctor([](void *dst) { new (dst) T(); });
-    }
+    // Always set: add_component without data calls hook.ctor unconditionally (world.cpp
+    // resolve_entity_cmd), and T is default constructible (static_assert above). ctor() does not
+    // mark the type non-trivial, so trivial components keep their memcpy paths.
+    builder.ctor([](void *dst) { new (dst) T(); });
 
     if constexpr (!std::is_trivially_copyable_v<T>)
     {
@@ -103,10 +103,8 @@ TypeMetaBuilder<T> World::relation()
     {
         builder.has_data();
 
-        if constexpr (!std::is_default_constructible_v<T>)
-        {
-            builder.ctor([](void *dst) { new (dst) T(); });
-        }
+        // Always set, same reason as in component<T>().
+        builder.ctor([](void *dst) { new (dst) T(); });
 
         if constexpr (!std::is_trivially_copyable_v<T>)
         {
