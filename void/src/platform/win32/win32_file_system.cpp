@@ -5,53 +5,81 @@
 #define NOMINMAX
 #include <windows.h>
 
+#include "logger/log_win32.h"
+
+// Async reads: docs/design/file-system.md.
+// Threads: async_read/cancel/is_pending/close run on main. One FS-owned IO thread sleeps in
+// GetQueuedCompletionStatusEx and turns each completion into a job; the job runs the user callback
+// on a worker, then releases the request slot. Nothing in the IO thread or the dispatch job touches
+// a Vallocator or the (unsynchronized) logger.
+
 namespace VoidEngine::FS
 {
 
+enum FileEntryFlag : uint32_t
+{
+    FILE_ENTRY_ASYNC = 0x01U,
+};
+
+// `handle` and `next_free` are separate fields (not a union), so a stale File never reads a
+// free-list pointer as a HANDLE.
 struct File_T
 {
     HANDLE handle;
+    uint32_t flags;
+    File_T *next_free;
 };
 
-struct FileNode
+enum class SlotState : uint8_t
 {
-    union
-    {
-        FileNode *next;
-        File_T file;
-    };
+    FREE,
+    IN_FLIGHT, // ReadFile issued, completion not yet taken by the IO thread
+    COMPLETED, // dispatch job scheduled, callback not yet returned
 };
+
+struct IORequestSlot
+{
+    OVERLAPPED ov; // FIRST member: the LPOVERLAPPED from a completion casts straight back to the slot
+    HANDLE os_file;
+    File file;
+    void *buffer;
+    uint64_t size;
+    uint64_t offset;
+    uint64_t transferred; // written by the IO thread
+    Vallocator *owner;
+    IOCallback callback;
+    void *user_data;
+    JobCounter *counter;
+    JobPriority priority;
+    uint32_t os_error;    // written by the IO thread
+    uint32_t generation;  // guarded by slot_mtx_; bumped on release, skips 0
+    uint32_t next_free;   // free-list link (index), guarded by slot_mtx_
+    std::atomic<SlotState> state;
+    IOStatus status;      // written by the IO thread before schedule (schedule's mutex publishes it)
+};
+
+constexpr uint32_t NO_FREE_SLOT = UINT32_MAX;
+constexpr ULONG_PTR SHUTDOWN_KEY = 0xDEAD;
+constexpr uint32_t IO_BATCH = 64;
+constexpr uint64_t DRAIN_TIMEOUT_MS = 5000;
 
 struct IOContext
 {
-    HANDLE iocp_;
-    FileNode files_[MAX_OPENED_FILE];
-    FileNode *free_file_;
+    HANDLE iocp_;                  // NULL when not started
+    std::thread io_thread_;
+    std::mutex slot_mtx_;          // slot free list, generations, cancel
+    IORequestSlot slots_[MAX_INFLIGHT_IO];
+    uint32_t free_slot_head_;
+    std::atomic<uint32_t> inflight_; // issued and callback not yet returned
+    std::atomic<bool> accepting_;
+    std::mutex file_mtx_;          // file table
+    File_T files_[MAX_OPENED_FILE];
+    File_T *free_file_;
     uint32_t file_count_;
-    std::atomic<bool> can_write_;
-    std::atomic<bool> running_;
+    bool files_ready_;             // file table built (lazily, so sync FS works before startup)
 };
-
 
 const File INVALID_FILE = nullptr;
-
-struct IO_Request
-{
-    IO_Request()
-        : buffer_size_(0), buffer_(nullptr), callback_(nullptr), user_data_(nullptr),
-          vallocator_(nullptr)
-    {
-    }
-
-    OVERLAPPED data_;
-    uint64_t buffer_size_;
-    void *buffer_;
-    void (*callback_)(void *, void *);
-    void *user_data_;
-    Vallocator *vallocator_;
-};
-
-static ULONG_PTR SHUTDOWN_KEY = 0xDEAD;
 
 static IOContext g_ctx;
 
@@ -91,26 +119,453 @@ char8_t *utf16_to_utf8(Arena &arena, const wchar_t *utf16, int32_t *out_len)
     return RCAST(char8_t *, buf);
 }
 
-void startup(uint32_t max_concurrency)
+// ---- File table ---------------------------------------------------------------------------------
+
+// Caller holds file_mtx_.
+static void init_file_table_locked()
 {
-    HANDLE iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, NULL, max_concurrency);
-    ENGINE_ASSERT_WIN32(iocp != INVALID_HANDLE_VALUE);
-    g_ctx.iocp_ = iocp;
-    g_ctx.running_.store(true);
-    g_ctx.free_file_ = nullptr;
-    for (uint32_t idx = 0; idx < MAX_OPENED_FILE; ++idx)
+    if (g_ctx.files_ready_)
     {
-        g_ctx.files_[idx].next = g_ctx.free_file_;
-        g_ctx.free_file_ = &g_ctx.files_[idx];
+        return;
     }
-    g_ctx.can_write_.store(true, std::memory_order_release);
+    g_ctx.free_file_ = nullptr;
+    for (uint32_t idx = MAX_OPENED_FILE; idx > 0;)
+    {
+        File_T &entry = g_ctx.files_[--idx];
+        entry.handle = INVALID_HANDLE_VALUE;
+        entry.flags = 0;
+        entry.next_free = g_ctx.free_file_;
+        g_ctx.free_file_ = &entry;
+    }
+    g_ctx.file_count_ = 0;
+    g_ctx.files_ready_ = true;
+}
+
+static File_T *acquire_file_entry()
+{
+    std::lock_guard lock(g_ctx.file_mtx_);
+    init_file_table_locked();
+    File_T *entry = g_ctx.free_file_;
+    if (!entry)
+    {
+        return nullptr;
+    }
+    g_ctx.free_file_ = entry->next_free;
+    entry->next_free = nullptr;
+    ++g_ctx.file_count_;
+    return entry;
+}
+
+static void release_file_entry(File_T *entry)
+{
+    std::lock_guard lock(g_ctx.file_mtx_);
+    ENGINE_ASSERT(g_ctx.file_count_ > 0, "File table underflow!");
+    entry->handle = INVALID_HANDLE_VALUE;
+    entry->flags = 0;
+    entry->next_free = g_ctx.free_file_;
+    g_ctx.free_file_ = entry;
+    --g_ctx.file_count_;
+}
+
+static bool is_async(File file)
+{
+    return (file->flags & FILE_ENTRY_ASYNC) != 0;
+}
+
+// ---- Request slots --------------------------------------------------------------------------------
+
+// Caller holds slot_mtx_.
+static IORequestSlot *pop_free_slot_locked()
+{
+    if (g_ctx.free_slot_head_ == NO_FREE_SLOT)
+    {
+        return nullptr;
+    }
+    IORequestSlot *slot = &g_ctx.slots_[g_ctx.free_slot_head_];
+    g_ctx.free_slot_head_ = slot->next_free;
+    slot->next_free = NO_FREE_SLOT;
+    return slot;
+}
+
+// Caller holds slot_mtx_.
+static void push_free_slot_locked(IORequestSlot *slot)
+{
+    ++slot->generation;
+    if (slot->generation == 0)
+    {
+        slot->generation = 1;
+    }
+    slot->state.store(SlotState::FREE, std::memory_order_release);
+    slot->next_free = SCAST(uint32_t, slot - g_ctx.slots_);
+    std::swap(slot->next_free, g_ctx.free_slot_head_);
+}
+
+static void io_dispatch_job(void *, void *ex_data)
+{
+    IORequestSlot *slot = SCAST(IORequestSlot *, ex_data);
+
+    IOResult result;
+    result.file = slot->file;
+    result.buffer = slot->buffer;
+    result.buffer_size = slot->size;
+    result.offset = slot->offset;
+    result.transferred = slot->transferred;
+    result.owner = slot->owner;
+    result.user_data = slot->user_data;
+    result.os_error = slot->os_error;
+    result.status = slot->status;
+
+    slot->callback(result);
+
+    {
+        std::lock_guard lock(g_ctx.slot_mtx_);
+        push_free_slot_locked(slot);
+    }
+    g_ctx.inflight_.fetch_sub(1, std::memory_order_release);
+}
+
+static void complete_request(const OVERLAPPED_ENTRY &entry)
+{
+    IORequestSlot *slot = RCAST(IORequestSlot *, entry.lpOverlapped);
+    ENGINE_ASSERT(slot >= g_ctx.slots_ && slot < g_ctx.slots_ + MAX_INFLIGHT_IO,
+                  "Completion for an unknown OVERLAPPED!");
+    ENGINE_ASSERT(slot->state.load(std::memory_order_acquire) == SlotState::IN_FLIGHT,
+                  "Completion for a slot that is not in flight!");
+
+    // close() waits for IN_FLIGHT -> COMPLETED before CloseHandle, so os_file is still open here.
+    DWORD transferred = 0;
+    if (GetOverlappedResult(slot->os_file, &slot->ov, &transferred, FALSE))
+    {
+        slot->os_error = 0;
+        slot->status = transferred < slot->size ? IOStatus::END_OF_FILE : IOStatus::SUCCESS;
+    }
+    else
+    {
+        DWORD error = GetLastError();
+        slot->os_error = error;
+        switch (error)
+        {
+        case ERROR_HANDLE_EOF:
+            slot->status = IOStatus::END_OF_FILE;
+            slot->os_error = 0;
+            break;
+        case ERROR_OPERATION_ABORTED:
+            slot->status = IOStatus::CANCELLED;
+            break;
+        default:
+            slot->status = IOStatus::FAILED;
+            break;
+        }
+    }
+    slot->transferred = transferred;
+    slot->state.store(SlotState::COMPLETED, std::memory_order_release);
+
+    Job job;
+    job.fn_ = io_dispatch_job;
+    job.context_ = &g_ctx;
+    job.ex_data_ = slot;
+    job.counter_ = slot->counter;
+    JobSystem::get().schedule(job, slot->priority);
+}
+
+static void io_thread_main()
+{
+    for (;;)
+    {
+        OVERLAPPED_ENTRY entries[IO_BATCH];
+        ULONG count = 0;
+        // Sleeps in the kernel until a completion or the shutdown packet arrives.
+        if (!GetQueuedCompletionStatusEx(g_ctx.iocp_, entries, IO_BATCH, &count, INFINITE, FALSE))
+        {
+            // Port closed or invalid: exit rather than spin. Not logged: the logger is main-thread only.
+            return;
+        }
+
+        bool shutdown_requested = false;
+        for (ULONG idx = 0; idx < count; ++idx)
+        {
+            if (entries[idx].lpCompletionKey == SHUTDOWN_KEY && !entries[idx].lpOverlapped)
+            {
+                shutdown_requested = true;
+                continue;
+            }
+            complete_request(entries[idx]);
+        }
+        if (shutdown_requested)
+        {
+            return;
+        }
+    }
+}
+
+// Waits until no slot reading `handle` is IN_FLIGHT, i.e. the IO thread has taken every completion
+// for it. Used before CloseHandle so GetOverlappedResult never sees a closed handle.
+static void wait_for_file_completions(HANDLE handle)
+{
+    uint64_t start = GetTickCount64();
+    for (;;)
+    {
+        bool in_flight = false;
+        {
+            std::lock_guard lock(g_ctx.slot_mtx_);
+            for (uint32_t idx = 0; idx < MAX_INFLIGHT_IO; ++idx)
+            {
+                IORequestSlot &slot = g_ctx.slots_[idx];
+                if (slot.os_file == handle &&
+                    slot.state.load(std::memory_order_acquire) == SlotState::IN_FLIGHT)
+                {
+                    in_flight = true;
+                    break;
+                }
+            }
+        }
+        if (!in_flight)
+        {
+            return;
+        }
+        if (GetTickCount64() - start > DRAIN_TIMEOUT_MS)
+        {
+            LOG_ERROR("FS", "Timed out waiting for cancelled reads before closing a file!");
+            return;
+        }
+        SwitchToThread();
+    }
+}
+
+// ---- Lifetime ---------------------------------------------------------------------------------
+
+void startup()
+{
+    ENGINE_ASSERT(g_ctx.iocp_ == NULL, "File system is already started!");
+    ENGINE_ASSERT(JobSystem::is_main_thread(), "FS::startup must run on the main thread!");
+
+    // concurrency 1: only the IO thread ever waits on the port
+    HANDLE iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+    ENGINE_ASSERT_WIN32(iocp != NULL);
+    g_ctx.iocp_ = iocp;
+
+    {
+        std::lock_guard lock(g_ctx.file_mtx_);
+        init_file_table_locked();
+    }
+
+    {
+        std::lock_guard lock(g_ctx.slot_mtx_);
+        g_ctx.free_slot_head_ = NO_FREE_SLOT;
+        for (uint32_t idx = MAX_INFLIGHT_IO; idx > 0;)
+        {
+            IORequestSlot &slot = g_ctx.slots_[--idx];
+            std::memset(&slot.ov, 0, sizeof(slot.ov));
+            slot.os_file = INVALID_HANDLE_VALUE;
+            slot.generation = 1;
+            slot.state.store(SlotState::FREE, std::memory_order_relaxed);
+            slot.next_free = g_ctx.free_slot_head_;
+            g_ctx.free_slot_head_ = idx;
+        }
+    }
+
+    g_ctx.inflight_.store(0, std::memory_order_relaxed);
+    g_ctx.accepting_.store(true, std::memory_order_release);
+    g_ctx.io_thread_ = std::thread(io_thread_main);
 }
 
 void shutdown()
 {
-    g_ctx.running_.store(false);
+    if (g_ctx.iocp_ == NULL)
+    {
+        return;
+    }
+    g_ctx.accepting_.store(false, std::memory_order_release);
+
+    {
+        std::lock_guard lock(g_ctx.slot_mtx_);
+        for (uint32_t idx = 0; idx < MAX_INFLIGHT_IO; ++idx)
+        {
+            IORequestSlot &slot = g_ctx.slots_[idx];
+            if (slot.state.load(std::memory_order_acquire) == SlotState::IN_FLIGHT)
+            {
+                CancelIoEx(slot.os_file, &slot.ov);
+            }
+        }
+    }
+
+    // Workers are still alive, so the callbacks of cancelled/finishing reads run.
+    uint64_t start = GetTickCount64();
+    while (g_ctx.inflight_.load(std::memory_order_acquire) != 0)
+    {
+        if (GetTickCount64() - start > DRAIN_TIMEOUT_MS)
+        {
+            LOG_ERROR("FS", "Timed out draining %u async reads at shutdown!",
+                      g_ctx.inflight_.load(std::memory_order_relaxed));
+            break;
+        }
+        Sleep(1);
+    }
+
     PostQueuedCompletionStatus(g_ctx.iocp_, 0, SHUTDOWN_KEY, nullptr);
+    if (g_ctx.io_thread_.joinable())
+    {
+        g_ctx.io_thread_.join();
+    }
+    CloseHandle(g_ctx.iocp_);
+    g_ctx.iocp_ = NULL;
+
+    uint32_t open_files = 0;
+    {
+        std::lock_guard lock(g_ctx.file_mtx_);
+        open_files = g_ctx.file_count_;
+    }
+    if (open_files > 0)
+    {
+        LOG_WARN("FS", "%u files still open at FS shutdown!", open_files);
+    }
 }
+
+// ---- Async reads --------------------------------------------------------------------------------
+
+IOHandle async_read(const ReadDesc &desc)
+{
+    ENGINE_ASSERT(JobSystem::is_main_thread(), "async_read is main thread only!");
+    ENGINE_ASSERT(g_ctx.accepting_.load(std::memory_order_acquire), "FS is not accepting reads!");
+    ENGINE_ASSERT(desc.callback, "Async read callback must not be null!");
+    ENGINE_ASSERT((desc.dst != nullptr) != (desc.alloc != nullptr), "Set exactly one of dst / alloc!");
+    ENGINE_ASSERT(desc.file != INVALID_FILE && is_async(desc.file), "File must be opened with ASYNC_FLAG!");
+    ENGINE_ASSERT(desc.size > 0 && desc.size <= MAX_IO_READ_SIZE, "Async read size out of range!");
+
+    void *buffer = desc.dst;
+    if (desc.alloc)
+    {
+        buffer = desc.alloc->valloc(desc.size, DEFAULT_ALIGNMENT);
+        if (!buffer)
+        {
+            LOG_WARN("FS", "Failed to allocate %llu bytes for an async read!", desc.size);
+            return INVALID_IO_HANDLE;
+        }
+    }
+
+    IORequestSlot *slot = nullptr;
+    {
+        std::lock_guard lock(g_ctx.slot_mtx_);
+        slot = pop_free_slot_locked();
+    }
+    if (!slot)
+    {
+        if (desc.alloc)
+        {
+            desc.alloc->vfree(desc.size, buffer);
+        }
+        LOG_WARN("FS", "Too many async reads in flight (%u)!", MAX_INFLIGHT_IO);
+        return INVALID_IO_HANDLE;
+    }
+
+    std::memset(&slot->ov, 0, sizeof(slot->ov));
+    slot->ov.Offset = low_32bit(desc.offset);
+    slot->ov.OffsetHigh = high_32bit(desc.offset);
+    slot->os_file = desc.file->handle;
+    slot->file = desc.file;
+    slot->buffer = buffer;
+    slot->size = desc.size;
+    slot->offset = desc.offset;
+    slot->transferred = 0;
+    slot->owner = desc.alloc;
+    slot->callback = desc.callback;
+    slot->user_data = desc.user_data;
+    slot->counter = desc.counter;
+    slot->priority = desc.priority;
+    slot->os_error = 0;
+    slot->status = IOStatus::FAILED;
+    // Read before ReadFile: the completion can release (and bump) the slot before ReadFile returns.
+    IOHandle handle{SCAST(uint32_t, slot - g_ctx.slots_), slot->generation};
+    slot->state.store(SlotState::IN_FLIGHT, std::memory_order_release);
+
+    g_ctx.inflight_.fetch_add(1, std::memory_order_acq_rel);
+    if (desc.counter)
+    {
+        desc.counter->dependency_count.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    // TRUE (sync completion) still queues a packet: FILE_SKIP_COMPLETION_PORT_ON_SUCCESS is never set.
+    if (ReadFile(slot->os_file, buffer, SCAST(DWORD, desc.size), nullptr, &slot->ov) ||
+        GetLastError() == ERROR_IO_PENDING)
+    {
+        return handle;
+    }
+
+    DWORD error = GetLastError();
+    {
+        std::lock_guard lock(g_ctx.slot_mtx_);
+        push_free_slot_locked(slot);
+    }
+    g_ctx.inflight_.fetch_sub(1, std::memory_order_acq_rel);
+    if (desc.counter)
+    {
+        JobSystem::get().signal(desc.counter);
+    }
+    if (desc.alloc)
+    {
+        desc.alloc->vfree(desc.size, buffer);
+    }
+    LOG_WARN("FS", "ReadFile failed to start an async read (error %lu)!", error);
+    return INVALID_IO_HANDLE;
+}
+
+IOHandle async_read(Vallocator &alloc, File file, uint64_t offset, uint64_t size, IOCallback callback,
+                    void *user_data)
+{
+    ReadDesc desc;
+    desc.file = file;
+    desc.offset = offset;
+    desc.size = size;
+    desc.alloc = &alloc;
+    desc.callback = callback;
+    desc.user_data = user_data;
+    return async_read(desc);
+}
+
+// false if the handle is stale or the operation was already completed
+bool cancel(IOHandle h)
+{
+    ENGINE_ASSERT(JobSystem::is_main_thread(), "cancel is main thread only!");
+    if (!is_valid(h) || h.index >= MAX_INFLIGHT_IO)
+    {
+        return false;
+    }
+    // Held across CancelIoEx so the slot cannot be released and reused underneath.
+    std::lock_guard lock(g_ctx.slot_mtx_);
+    IORequestSlot &slot = g_ctx.slots_[h.index];
+    if (slot.generation != h.generation ||
+        slot.state.load(std::memory_order_acquire) != SlotState::IN_FLIGHT)
+    {
+        return false;
+    }
+    // FALSE + ERROR_NOT_FOUND: the IO already finished, its normal completion is on the way.
+    return CancelIoEx(slot.os_file, &slot.ov) != 0;
+}
+
+bool is_pending(IOHandle h)
+{
+    ENGINE_ASSERT(JobSystem::is_main_thread(), "is_pending is main thread only!");
+    if (!is_valid(h) || h.index >= MAX_INFLIGHT_IO)
+    {
+        return false;
+    }
+    std::lock_guard lock(g_ctx.slot_mtx_);
+    IORequestSlot &slot = g_ctx.slots_[h.index];
+    return slot.generation == h.generation &&
+           slot.state.load(std::memory_order_acquire) != SlotState::FREE;
+}
+
+void free_read_buffer(const IOResult &result)
+{
+    if (!result.owner || !result.buffer)
+    {
+        return;
+    }
+    ENGINE_ASSERT(JobSystem::is_main_thread(), "FS read buffers are freed on the main thread!");
+    result.owner->vfree(result.buffer_size, result.buffer);
+}
+
+// ---- Sync API ---------------------------------------------------------------------------------
 
 DirectoryType get_directory_type(StringView path)
 {
@@ -262,50 +717,48 @@ File open(StringView path, FileOptionFlags flags)
         return INVALID_FILE;
     }
 
-    bool expected = true;
-    while (!g_ctx.can_write_.compare_exchange_strong(expected, false, std::memory_order_acquire,
-                                                    std::memory_order_relaxed))
-    {
-        expected = true;
-    }
-
-    FileNode *node = g_ctx.free_file_;
-    g_ctx.free_file_ = node->next;
-    node->file.handle = handle;
-    ++g_ctx.file_count_;
-    ENGINE_ASSERT(g_ctx.file_count_ <= MAX_OPENED_FILE, "Exceed maximum opened file!");
-    g_ctx.can_write_.store(true, std::memory_order_release);
-
     if (async)
     {
-        ENGINE_ASSERT(g_ctx.iocp_ != INVALID_HANDLE_VALUE, "Invalid IOCP handle!");
-        HANDLE iocp = CreateIoCompletionPort(node->file.handle, g_ctx.iocp_, NULL, 0);
-        ENGINE_ASSERT(iocp == g_ctx.iocp_, "IOCP mismatch handle!");
+        // A file that is not associated with the port never completes its reads: fail the open.
+        if (g_ctx.iocp_ == NULL || CreateIoCompletionPort(handle, g_ctx.iocp_, 0, 0) != g_ctx.iocp_)
+        {
+            CloseHandle(handle);
+            return INVALID_FILE;
+        }
     }
-    return &node->file;
+
+    File_T *entry = acquire_file_entry();
+    if (!entry)
+    {
+        // Async: no read was issued on the handle yet, so closing it here is safe.
+        CloseHandle(handle);
+        LOG_ERROR("FS", "Exceeded the maximum number of open files (%u)!", MAX_OPENED_FILE);
+        return INVALID_FILE;
+    }
+    entry->handle = handle;
+    entry->flags = async ? FILE_ENTRY_ASYNC : 0;
+    return entry;
 }
 
 bool close(File file)
 {
-    BOOL result = CloseHandle(file->handle);
-    if (result)
+    if (file == INVALID_FILE)
     {
-        bool expected = true;
-        while (!g_ctx.can_write_.compare_exchange_strong(expected, false, std::memory_order_acquire,
-                                                        std::memory_order_relaxed))
-        {
-            expected = true;
-        }
+        return false;
+    }
+    ENGINE_ASSERT(file->handle != INVALID_HANDLE_VALUE, "Double close on a file handle!");
 
-        FileNode *new_head = RCAST(FileNode *, file);
-        new_head->next = g_ctx.free_file_;
-        g_ctx.free_file_ = new_head;
-        ENGINE_ASSERT(g_ctx.file_count_ > 0, "Double close on some file handle!");
-        --g_ctx.file_count_;
-        g_ctx.can_write_.store(true, std::memory_order_release);
+    if (is_async(file))
+    {
+        // Cancelled reads still complete through the port, with CANCELLED.
+        CancelIoEx(file->handle, nullptr);
+        wait_for_file_completions(file->handle);
     }
 
-    return result;
+    BOOL result = CloseHandle(file->handle);
+    // the entry goes back even if CloseHandle failed: the handle is unusable either way
+    release_file_entry(file);
+    return result != 0;
 }
 
 uint64_t get_file_size(File file)
@@ -321,74 +774,84 @@ uint64_t get_file_size(File file)
 
 void *read(Vallocator &vallocator, File file, uint64_t *out_size)
 {
-    ENGINE_ASSERT(file->handle != INVALID_HANDLE_VALUE, "");
+    ENGINE_ASSERT(file != INVALID_FILE && file->handle != INVALID_HANDLE_VALUE, "Invalid file!");
+    ENGINE_ASSERT(!is_async(file), "Sync read on a file opened with ASYNC_FLAG!");
+    if (out_size)
+    {
+        *out_size = 0;
+    }
     uint64_t size = get_file_size(file);
     if (size == 0)
     {
+        return nullptr;
+    }
+
+    // whole file: start at 0 whatever the current file pointer is
+    LARGE_INTEGER zero{};
+    if (!SetFilePointerEx(file->handle, zero, nullptr, FILE_BEGIN))
+    {
+        return nullptr;
+    }
+
+    void *buffer = vallocator.valloc(size, DEFAULT_ALIGNMENT);
+    if (!buffer)
+    {
+        return nullptr;
+    }
+
+    // ReadFile takes a DWORD and may return fewer bytes than asked: loop in chunks
+    uint64_t total = 0;
+    while (total < size)
+    {
+        DWORD chunk = SCAST(DWORD, std::min<uint64_t>(size - total, MAX_IO_READ_SIZE));
+        DWORD read_bytes = 0;
+        if (!ReadFile(file->handle, OFFSET_ADDR(buffer, total), chunk, &read_bytes, NULL) || read_bytes == 0)
+        {
+            break;
+        }
+        total += read_bytes;
+    }
+    if (total != size)
+    {
+        vallocator.vfree(size, buffer);
         return nullptr;
     }
     if (out_size)
     {
         *out_size = size;
     }
-    void *buffer = vallocator.valloc(size, DEFAULT_ALIGNMENT);
-    DWORD byte_read = 0;
-    BOOL result = ReadFile(file->handle, buffer, size, &byte_read, NULL);
-    if (!result || byte_read != size)
-    {
-        vallocator.vfree(size, buffer);
-        return nullptr;
-    }
     return buffer;
 }
 
-bool async_read(Vallocator &vallocator, File file, uint64_t offset, uint64_t size,
-                void (*callback)(void *, void *), void *user_data)
+bool write(File file, const void *data, uint64_t num_bytes_to_write)
 {
-    ENGINE_ASSERT(file->handle != INVALID_HANDLE_VALUE, "");
-    // TODO move this transient allocator
-    void *buffer = vallocator.valloc(size, DEFAULT_ALIGNMENT);
-    ENGINE_ASSERT(buffer, "");
-    IO_Request *request =
-        SCAST(IO_Request *, vallocator.valloc(sizeof(IO_Request), alignof(IO_Request)));
-    ENGINE_ASSERT(request, "");
+    ENGINE_ASSERT(file != INVALID_FILE && file->handle != INVALID_HANDLE_VALUE, "Invalid file!");
+    ENGINE_ASSERT(!is_async(file), "Sync write on a file opened with ASYNC_FLAG!");
 
-    request->buffer_ = buffer;
-    request->buffer_size_ = size;
-    request->data_.Offset = low_32bit(size);
-    request->data_.OffsetHigh = high_32bit(size);
-    request->callback_ = callback;
-    request->user_data_ = user_data;
-    request->vallocator_ = &vallocator;
-
-    BOOL result = ReadFile(file->handle, buffer, size, NULL, &request->data_);
-    if (!result && GetLastError() == ERROR_IO_PENDING)
+    uint64_t total = 0;
+    while (total < num_bytes_to_write)
     {
-        return true;
+        DWORD chunk = SCAST(DWORD, std::min<uint64_t>(num_bytes_to_write - total, MAX_IO_READ_SIZE));
+        DWORD written = 0;
+        if (!WriteFile(file->handle, OFFSET_ADDR(data, total), chunk, &written, NULL) || written == 0)
+        {
+            return false;
+        }
+        total += written;
     }
-    vallocator.vfree(sizeof(IO_Request), request);
-    vallocator.vfree(size, buffer);
-    return false;
+    return true;
 }
 
-void write(File file, const void *data, uint64_t num_bytes_to_write)
+bool flush(File file)
 {
-    DWORD num_bytes_written = 0;
-    BOOL result = WriteFile(file->handle, data, num_bytes_to_write, &num_bytes_written, NULL);
-
-    if (!result)
-    {
-        ENGINE_ASSERT(false, "Failed to write!");
-    }
+    ENGINE_ASSERT(file != INVALID_FILE, "Invalid file!");
+    return FlushFileBuffers(file->handle) != 0;
 }
 
-void flush(File file)
+bool seek(File file, int64_t offset, FileAnchor anchor)
 {
-    FlushFileBuffers(file->handle);
-}
-
-void seek(File file, uint64_t offset, FileAnchor anchor)
-{
+    ENGINE_ASSERT(file != INVALID_FILE, "Invalid file!");
+    ENGINE_ASSERT(!is_async(file), "seek is meaningless on a file opened with ASYNC_FLAG!");
     DWORD move_method = 0;
     switch (anchor)
     {
@@ -415,23 +878,19 @@ void seek(File file, uint64_t offset, FileAnchor anchor)
 
     LARGE_INTEGER dist;
     dist.QuadPart = offset;
-    SetFilePointerEx(file->handle, dist, NULL, move_method);
+    return SetFilePointerEx(file->handle, dist, NULL, move_method) != 0;
 }
 
 uint64_t get_file_offset(File file)
 {
-    LONG offset_high = 0;
-    DWORD offset_low = SetFilePointer(file->handle, 0, &offset_high, FILE_CURRENT);
-
-    if (offset_low == INVALID_SET_FILE_POINTER)
+    ENGINE_ASSERT(file != INVALID_FILE, "Invalid file!");
+    LARGE_INTEGER zero{};
+    LARGE_INTEGER position{};
+    if (!SetFilePointerEx(file->handle, zero, &position, FILE_CURRENT))
     {
+        return 0;
     }
-
-    LARGE_INTEGER result;
-    result.LowPart = offset_low;
-    result.HighPart = offset_high;
-
-    return result.QuadPart;
+    return SCAST(uint64_t, position.QuadPart);
 }
 
 bool create(StringView path)
@@ -536,7 +995,6 @@ DynamicArray<DirectoryInfo> find_children(Arena &arena, StringView path)
 
         DirectoryType type =
             (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) > 0 ? DIRECTORY_TYPE : FILE_TYPE;
-        uint64_t size = SCAST(uint64_t, data.nFileSizeLow) | (SCAST(uint64_t, data.nFileSizeHigh) << 32);
         FileMeta meta = extract_metadata(data.nFileSizeLow, data.nFileSizeHigh, data.ftLastWriteTime,
                                          data.ftCreationTime);
         DirectoryInfo node;
@@ -558,55 +1016,24 @@ DynamicArray<DirectoryInfo> find_children(Arena &arena, StringView path)
     return info;
 }
 
-void poll_io_completions(void *, void *)
-{
-    while (g_ctx.running_)
-    {
-        std::cout << "FS Running 1" << std::endl;
-        DWORD byte_transferred;
-        OVERLAPPED *overlapped;
-        ULONG_PTR completion_key;
-        BOOL result = GetQueuedCompletionStatus(g_ctx.iocp_, &byte_transferred, &completion_key,
-                                                &overlapped, INFINITE);
-
-        std::cout << "FS Running" << std::endl;
-        if (result && overlapped)
-        {
-            std::cout << "========== Loaded " << byte_transferred << "===========" << std::endl;
-
-            IO_Request *request = RCAST(IO_Request *, overlapped);
-            ENGINE_ASSERT(request, "IO request must not be null!");
-            ENGINE_ASSERT(request->vallocator_, "Async read vallocator must not be null!");
-            ENGINE_ASSERT(request->callback_, "Async read callback must not be null!");
-            Job job;
-            job.fn_ = request->callback_;
-            job.context_ = request->user_data_;
-            job.ex_data_ = request->buffer_;
-            JobSystem::get().schedule(job, JobPriority::HIGH);
-            request->vallocator_->vfree(sizeof(IO_Request), request);
-            continue;
-        }
-        if (completion_key == SHUTDOWN_KEY)
-        {
-            CloseHandle(g_ctx.iocp_);
-            std::cout << "FileSystem Shutdown" << std::endl;
-        }
-    }
-}
-
 String get_absolute_path(Arena &arena, StringView path)
 {
-    ENGINE_ASSERT(path.is_empty(), "Path must not be null!");
+    ENGINE_ASSERT(!path.is_empty(), "Path must not be null!");
     Arena *scratch = t_scratches.get_scratch(&arena);
     ScopedScratchTemp temp;
     temp.start_scratch(scratch);
 
     wchar_t *utf16 = utf8_to_utf16(scratch, path.data(), path.get_length());
+    // size includes the null terminator; a successful second call returns the length without it
     DWORD size = GetFullPathNameW(utf16, 0, nullptr, nullptr);
-    ENGINE_ASSERT(size, "Failed to get absolute path!");
+    if (size == 0)
+    {
+        temp.end_scratch();
+        return String();
+    }
     wchar_t *abs_path = arena_push_array<wchar_t>(*scratch, size);
     DWORD written = GetFullPathNameW(utf16, size, abs_path, nullptr);
-    if (written != size)
+    if (written == 0 || written >= size)
     {
         temp.end_scratch();
         return String();

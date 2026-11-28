@@ -571,7 +571,7 @@ VkSurfaceFormatKHR VulkanBackend::choose_surface_format(VkSurfaceFormatKHR *form
         }
     }
 
-    LOG_WARN("[VULKAN]", "Surface does not have ideal format!");
+    LOG_WARN("VULKAN", "Surface does not have ideal format!");
     return formats[0];
 }
 

@@ -14,6 +14,9 @@ bool Application::startup()
     running_ = true;
     resizing_ = false;
     vallocator_.init(gib(64), mib(4), gib(64), mib(4));
+    // Main thread scratch arenas: first in, last out. Vulkan init and ECS teardown (after
+    // JobSystem::shutdown) both use them, so JobSystem must not own them.
+    t_scratches.init();
 
     window_ = Window::create(vallocator_, WindowProperty(), [this](InputEvent &e) { on_event(e); });
 
@@ -30,7 +33,6 @@ bool Application::startup()
     Logger::set_window_handle(window_->get_window_handle());
 
     Profiler::StartUp(window_);
-    // Also initializes the main thread's t_scratches, which Vulkan init uses: keep it before Vulkan.
     job_system.startup(vallocator_, 0);
 
     // Order: window -> Vulkan -> ImGui context + platform -> ImGui renderer (docs/design/imgui.md).
@@ -48,13 +50,8 @@ bool Application::startup()
         return false;
     }
 
+    // After JobSystem: FS owns its IO thread, and completions become jobs.
     FS::startup();
-    // setup async io polling
-    Job IOCompletionPollingJob;
-    IOCompletionPollingJob.fn_ = FS::poll_io_completions;
-    IOCompletionPollingJob.context_ = this;
-
-    JobSystem::get().schedule(IOCompletionPollingJob, JobPriority::CRITICAL);
     String pwd = FS::get_current_directory(vallocator_);
     String resource_path;
     resource_path.init(vallocator_, 64);
@@ -70,9 +67,10 @@ bool Application::startup()
 void Application::shutdown()
 {
     running_ = false;
+    // Order (docs/design/file-system.md): ResourceSystem cancels its reads and closes its files ->
+    // FS drains the callbacks (workers still alive) -> ResourceSystem frees its buffers -> JobSystem.
+    resource_system_.cancel_io();
     resource_system_.shutdown();
-    FS::shutdown();
-    job_system.shutdown();
 
     // Order: ImGui renderer (waits idle) -> layers -> ImGui context -> Vulkan -> window.
     if (vulkan_)
@@ -96,7 +94,11 @@ void Application::shutdown()
         destruct(vallocator_, vulkan_);
         vulkan_ = nullptr;
     }
+
+    FS::shutdown();
+    job_system.shutdown();
     Window::destroy(vallocator_, window_);
+    t_scratches.destroy();
     vallocator_.destroy();
 }
 
@@ -116,6 +118,9 @@ void Application::update()
         {
             break; // closed during the message pump: don't render into a closing window
         }
+
+        // publish async loads that completed since the last frame (main thread only)
+        resource_system_.update();
 
         // renderer new frame first, then platform + ImGui::NewFrame
         vulkan_->imgui_new_frame();
