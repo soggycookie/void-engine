@@ -335,16 +335,26 @@ void destruct(Vallocator &allocator, T *data)
 }
 
 template <typename T>
-T *valloc_array(Vallocator &allocator, uint64_t count, std::source_location loc = std::source_location::current())
+T *valloc_array(Vallocator &allocator, uint64_t count,
+                 [[maybe_unused]] std::source_location loc = std::source_location::current())
 {
+#ifdef VOID_DEBUG
     void *addr = allocator.valloc(sizeof(T) * count, alignof(T), loc);
+#else
+    void *addr = allocator.valloc(sizeof(T) * count, alignof(T));
+#endif // VOID_DEBUG
     ENGINE_ASSERT(addr, "Failed to allocate array!");
     return SCAST(T *, addr);
 }
 
 template <typename T>
-void valloc_free_array(Vallocator &allocator, T *addr, uint64_t count, std::source_location loc = std::source_location::current())
+void valloc_free_array(Vallocator &allocator, T *addr, uint64_t count,
+                       [[maybe_unused]] std::source_location loc = std::source_location::current())
 {
+#ifdef VOID_DEBUG
     allocator.vfree(sizeof(T) * count, addr, loc);
+#else
+    allocator.vfree(sizeof(T) * count, addr);
+#endif // VOID_DEBUG
 }
 } // namespace VoidEngine

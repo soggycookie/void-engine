@@ -76,7 +76,7 @@ void-engine/
 Layout: `void/include` and `void/src` mirror each other. Platform code lives in `platform/<win32|vulkan|d3d11>/` on both sides. `resource/` holds engine content and `asset/` holds game content.
 
 ## Startup flow
-1. `src/platform/win32/win32_main.cpp`: `main()` in Debug builds (with CRT leak checking), `WinMain` in Release. Both run `new Application`, `startup()`, `update()` if startup succeeded, `shutdown()`, `FLUSH_LOG()`, then `delete`.
+1. `src/platform/win32/win32_main.cpp`: `main()` in Debug builds (with CRT leak checking), `WinMain` in Release. Both call `run_engine()`: `Logger::startup`, `new Application`, `startup()`, `update()` if startup succeeded, `shutdown()`, `delete`, then `Logger::shutdown`.
 2. `Application::startup`:
    - Initialize `Vallocator`.
    - `Window::create`, then `Logger::set_window_handle`.
@@ -91,8 +91,20 @@ Layout: `void/include` and `void/src` mirror each other. Platform code lives in 
 - **Format:** `.clang-format` (Allman braces, 4-space indent, 105 columns).
 - **Resource ownership:** every container and every object that owns resources must have an `init`/`destroy` pair. Do not rely on constructors and destructors to acquire and release resources.
 - **Memory:** custom containers and `Vallocator` are passed explicitly (e.g. `String::init(Vallocator&)`). Use `construct<T>(alloc, ...)` and `destruct(alloc, p)`. The STL is still used for threads, atomics and similar.
-- **Macros** (`utils.h`): `SCAST`/`RCAST`/`DCAST`, `OFFSET_ADDR`, `BYTE_OFFSET`, `kib`/`mib`/`gib`.
-- **Logging and asserts** (`logger/log.h`): `LOG_TRACE`/`LOG_INFO`/`LOG_DEBUG`/`LOG_WARN`/`LOG_ERROR`/`LOG_FATAL(channel, fmt, ...)`, `ENGINE_ASSERT(cond, msg)`, `DEBUG_BREAK()`, `FLUSH_LOG()`.
+- **Reuse `utils.h` and `pch.h`; do not write local copies.** Before you add a helper, macro or include to a file, check these two headers. If what you need is there, include the header and use it. If it is general-purpose and missing, add it to `utils.h` rather than defining it in your own file.
+  - `utils.h` (includes `pch.h`):
+    - Casts: `SCAST`/`RCAST`/`DCAST`.
+    - Pointer math: `OFFSET_ADDR`, `OFFSET_T_ADDR`, `BYTE_OFFSET`, `is_address_in_range`.
+    - Alignment and powers of two: `align_up`/`align_down` (for integers and pointers), `is_power_of_2`, `next_power_of_2`, `floor_log2`, `DEFAULT_ALIGNMENT`, `k_pageSize`.
+    - Sizes: `kib`/`mib`/`gib` and `to_kib`/`to_mib`/`to_gib`.
+    - 64-bit halves: `low_32bit`/`high_32bit`, `make_uint64`, `bump_high_32bit`.
+    - Strings: `to_ull` (for `%llu`), `str_len` (for `char8_t`), `utf8_encode`.
+    - Allocation: `aligned_alloc`/`aligned_free`.
+    - Class boilerplate: `NO_COPY_CTOR`/`NO_MOVE_CTOR`/`NO_COPY_ASSIGNMENT`/`NO_MOVE_ASSIGNMENT`, the `DEFAULT_*` family, `DEFAULT_COMPARABLE`, `DEFINE_HANDLE`.
+    - Other: `k_baseContainerCapacity`, `TimePoint`.
+  - `pch.h` already includes the common STL headers (`<algorithm>`, `<bit>`, `<functional>`, `<memory>`, `<type_traits>`, `<utility>`, `<thread>`, `<condition_variable>`, `<filesystem>` and others) and `<crtdbg.h>`. Do not include these again in each file.
+- **C++ exceptions are planned to be disabled in Release builds.** Engine code must not rely on `try`/`catch`/`throw`: report errors through return values, `ENGINE_ASSERT` or `LOG_FATAL`. Code that only inspects exceptions thrown by third-party or STL code (e.g. `on_terminate` in `logger/log.cpp`, which rethrows `std::current_exception()` to read `what()`) must be guarded with `#if defined(__cpp_exceptions) || defined(_CPPUNWIND)`, because `try` does not compile with `-fno-exceptions`.
+- **Logging and asserts** (`logger/log.h`, design in `docs/design/logger.md`): `LOG_TRACE`/`LOG_DEBUG`/`LOG_INFO`/`LOG_WARN`/`LOG_ERROR`/`LOG_FATAL(channel, fmt, ...)` go to `log/void-engine.log` and the console. Format and channel must be string literals, and arguments are printf-checked (`-Werror=format`). Use `ENGINE_ASSERT(cond, msg, ...)` for asserts (`ENGINE_ASSERT_WIN32` is in `logger/log_win32.h`). `PRINT(fmt, ...)` writes to stdout right away (debug only, not in the file). `FLUSH_LOG()` is the deferred pipeline's blocking flush, not a per-frame call. `LOG_TRACE`..`LOG_ERROR` are formatted later on the logger thread, so strings must end in `'\0'` (`%.*s` and `%n` do not compile). A new thread calls `Logger::set_thread_name` first and `Logger::unregister_thread` last. Asserts, unhandled exceptions, `std::terminate`, `abort()` and CRT errors drain the rings into the file before the process ends (not under a debugger for SEH). `void-engine.exe --log-stress` (Debug) runs the logger stress test and checker. Also `DEBUG_BREAK()`.
 
 ## Gotchas
 - Sources are found with `file(GLOB_RECURSE ... CONFIGURE_DEPENDS)`. If a new file is not picked up, re-run configure.

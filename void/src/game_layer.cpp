@@ -40,7 +40,6 @@ void GameLayer::on_update(double dt)
 
         // Application::get_app().get_vulkand_backend().DrawTest();
     }
-    FLUSH_LOG();
 }
 
 void GameLayer::on_detach()
@@ -122,13 +121,13 @@ void GameLayer::on_init()
                 if (input.is_btn_released(KeyCode::SPACE))
                 {
                     char name[32];
-                    std::snprintf(name, 32, "Fucker no %u", c);
+                    std::snprintf(name, 32, "Fucker no %zu", c);
                     iter.world->create_entity(name)
                         .assign_component<Position>(
                             Position{time.elapsed_time * 10, time.elapsed_time * 5})
                         .build();
                     char name_b[32];
-                    std::snprintf(name_b, 32, "Moron no %u", c);
+                    std::snprintf(name_b, 32, "Moron no %zu", c);
                     iter.world->create_entity(name_b)
                         .assign_component<Velocity>(
                             Velocity{(float)time.elapsed_time * 10, (float)time.elapsed_time * 5})

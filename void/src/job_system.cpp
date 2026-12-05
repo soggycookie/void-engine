@@ -1,5 +1,6 @@
 #include "job_system.h"
 #include "arena.h"
+#include "logger/log.h"
 
 namespace VoidEngine
 {
@@ -80,6 +81,10 @@ void JobSystem::signal(JobCounter *counter)
 
 void JobSystem::worker_main(uint32_t idx)
 {
+    char thread_name[16];
+    std::snprintf(thread_name, sizeof(thread_name), "worker %u", idx);
+    Logger::set_thread_name(thread_name);
+
     t_scratches.init();
     for (;;)
     {
@@ -103,5 +108,6 @@ void JobSystem::worker_main(uint32_t idx)
         }
     }
     t_scratches.destroy();
+    Logger::unregister_thread(); // last: nothing on this thread may log after it
 }
 } // namespace VoidEngine

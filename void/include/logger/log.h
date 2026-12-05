@@ -1,270 +1,474 @@
 #pragma once
-#include <cstdint>
-#include <cstdio>
-#include <iostream>
-#include <string>
-#include <string_view>
-#include <utility>
+// Logger public API (docs/design/logger.md). M2: LOG_* stores raw arguments in a per-thread ring; the
+// logger thread formats and writes them.
+// This header is a leaf dependency (arena.h, fixed_queue.h, vallocator.h): keep it free of <windows.h>
+// and of every engine header except utils.h.
+#include "utils.h"
 
-#define NOMINMAX
-#ifdef VOID_WIN32
-#include <windows.h>
-#include <winuser.h>
-#endif
+#include <atomic>
+#include <cstring>
+#include <tuple>
 
-#if defined(_MSC_VER)
-#include <intrin.h>
+#if defined(__clang__)
+#define DEBUG_BREAK() __builtin_debugtrap()
+#elif defined(_MSC_VER)
 #define DEBUG_BREAK() __debugbreak()
-#elif defined(__GNUC__) || defined(__clang__)
+#elif defined(__GNUC__)
 #define DEBUG_BREAK() __builtin_trap()
 #else
 #define DEBUG_BREAK() ((void)0)
 #endif
 
-namespace Logger
+namespace Logger // outside VoidEngine so the macros and call sites stay unchanged
 {
 
-enum class LogSeverity : uint32_t
+// D11: TRACE < DEBUG < INFO < WARN < ERROR < FATAL
+enum class LogSeverity : uint8_t
 {
     TRACE_LEVEL,
-    INFO_LEVEL,
     DEBUG_LEVEL,
+    INFO_LEVEL,
     WARN_LEVEL,
     ERROR_LEVEL,
     FATAL_LEVEL,
 };
 
-constexpr uint32_t MAX_LOG_MSG_LENGTH = 1024;
+#ifdef VOID_DEBUG
+constexpr LogSeverity DEFAULT_MIN_SEVERITY = LogSeverity::TRACE_LEVEL; // D16
+#else
+constexpr LogSeverity DEFAULT_MIN_SEVERITY = LogSeverity::INFO_LEVEL; // D16
+#endif
 
-struct LogEntry
+// Only accepts string literals, so a LogSite can keep a pointer instead of a copy.
+struct Literal
 {
-    const char *channel_;
-    const char *file_;
-    uint32_t line_;
-    LogSeverity severity_;
-    char msg_[MAX_LOG_MSG_LENGTH];
+    const char *p;
+    template <size_t N>
+    consteval Literal(const char (&s)[N]) : p(s)
+    {
+    }
 };
 
-constexpr uint32_t LOG_BUF_CAPACITY = 32;
-
-struct LogBuffer
+struct LogSite
 {
-    LogEntry entries_[LOG_BUF_CAPACITY];
-    uint32_t head_;
-    uint32_t tail_;
+    const char *fmt;
+    const char *file;
+    const char *channel;
+    uint32_t line;
+    LogSeverity severity;
 };
 
-extern LogBuffer g_log_buffer;
+struct LoggerDesc
+{
+    const char *file_path = "log/void-engine.log"; // UTF-8, relative to cwd (D14)
+    uint32_t ring_size = VoidEngine::kib(256);     // per thread, rounded up to a power of 2
+    uint32_t flush_interval_ms = 10;               // how often the logger thread wakes up
+    uint32_t keep_previous_runs = 3;               // .1 .. .N
+    LogSeverity min_severity = DEFAULT_MIN_SEVERITY;
+    LogSeverity console_min = DEFAULT_MIN_SEVERITY;
+    LogSeverity debugger_min = LogSeverity::WARN_LEVEL;
+};
 
-void set_window_handle(const void *window_handle);
+bool startup(const LoggerDesc &desc);   // first line of main(); false if the file could not be opened
+void shutdown();                        // after `delete app`
+void set_thread_name(const char *name); // call before the thread's first log line
+void unregister_thread();               // last call of a thread that exits: frees its ring
+void flush(); // blocking: returns once everything logged before the call is written
+void set_min_severity(LogSeverity s);
+void set_window_handle(const void *hwnd);
+
+[[noreturn]] void panic(const LogSite &site, const char *cond, const char *formatted_msg);
+[[noreturn]] void show_fatal_mbox(const char *caption, const char *content);
+
+// printf format checking only; never called (the macros wrap it in `if (false)`).
+[[gnu::format(printf, 1, 2)]] inline void check_format(const char *, ...)
+{
+}
+
+namespace detail
+{
+extern std::atomic<uint8_t> g_min_severity;
+
+template <typename>
+inline constexpr bool DEPENDENT_FALSE = false;
+
+// ---- Immediate formatting (LOG_FATAL, ENGINE_ASSERT, PRINT): passed straight to vsnprintf --------
+
+// Scalars, enums, C strings, raw pointers. Engine strings until M5.
+template <typename T>
+inline auto to_vararg(const T &v)
+{
+    using D = std::decay_t<T>;
+    if constexpr (std::is_enum_v<D>)
+        return SCAST(std::underlying_type_t<D>, v);
+    else if constexpr (std::is_same_v<D, std::nullptr_t>)
+        return SCAST(const void *, nullptr);
+    else if constexpr (std::is_same_v<D, float>)
+        return SCAST(double, v);
+    else if constexpr (std::is_arithmetic_v<D>)
+        return SCAST(D, v);
+    else if constexpr (std::is_pointer_v<D>) // also char[N]
+        return SCAST(const std::remove_pointer_t<D> *, v);
+    else
+        static_assert(DEPENDENT_FALSE<T>, "Logger: unsupported argument type. Pass a C string "
+                                          "(RCAST(const char *, s.data())) or a scalar (until M5).");
+}
+
+void write_sync(const LogSite *site, ...);
+[[noreturn, gnu::cold, gnu::noinline]] void fail_v(const LogSite *site, const char *cond, ...);
+void print_v(const char *fmt, ...);
+
+// ---- Deferred formatting (LOG_TRACE .. LOG_ERROR) --------------------------------------------------
+// A record is a RecordHeader followed by one slot per argument. Every slot is a multiple of 8 bytes:
+//   scalar  8 bytes, the value memcpy'd to the front
+//   string  uint32_t length + bytes + '\0', padded to 8 (length NULL_STRING: the pointer was null)
+
+constexpr uint32_t SLOT_SIZE = 8;
+constexpr uint32_t MAX_RECORD_SIZE = VoidEngine::kib(4);
+constexpr uint32_t MAX_LOG_ARGS = 64;
+constexpr uint32_t NULL_STRING = UINT32_MAX;
+
+enum class RecordKind : uint32_t
+{
+    RECORD,
+    PAD,  // only `size` and `kind` are written
+    DROP, // header (site/decode null) + one slot: how many records were dropped just before this point
+};
+
+using DecodeFn = int (*)(const LogSite &site, const uint8_t *args, char *out, uint32_t cap);
+
+struct RecordHeader
+{
+    uint32_t size; // header + slots; for PAD: bytes to the end of the buffer
+    RecordKind kind;
+    uint64_t ts; // QPC ticks
+    const LogSite *site;
+    DecodeFn decode;
+};
+static_assert(sizeof(RecordHeader) == 32 && alignof(RecordHeader) == SLOT_SIZE);
+
+struct LogRing;
+
+struct RecordWriter
+{
+    LogRing *ring;
+    uint8_t *args;     // where the first slot goes
+    uint64_t new_tail; // published by commit_record
+    uint64_t busy_end; // even value that closes the ordering window
+    LogSeverity severity;
+};
+
+enum class BeginResult : uint8_t
+{
+    OK,
+    DROPPED,  // ring full, counted
+    FALLBACK, // logger not running or no free ring: format now
+};
+
+BeginResult begin_record(RecordWriter &out, const LogSite &site, DecodeFn decode, uint32_t size);
+void commit_record(const RecordWriter &writer);
+int format_args(char *out, uint32_t cap, const char *fmt, ...);
+
+struct ArgInfo
+{
+    uint32_t len = 0; // strings only
+    bool is_string = false;
+    bool cut = false; // shortened to fit the record: ends in "..."
+};
+
+// Shortens the longest strings until the record fits. Returns the new record size.
+uint32_t fit_strings(ArgInfo *infos, uint32_t count, uint32_t size);
+
+constexpr uint32_t string_slot_size(uint32_t len)
+{
+    return SCAST(uint32_t, VoidEngine::align_up(sizeof(uint32_t) + len + 1, SLOT_SIZE));
+}
+
+// The arguments are read later, on another thread, so nothing that points at caller memory may be
+// stored except as a bare address (%p).
+template <typename T>
+inline auto capture(const T &v)
+{
+    using D = std::decay_t<T>;
+    if constexpr (std::is_enum_v<D>)
+        return SCAST(std::underlying_type_t<D>, v);
+    else if constexpr (std::is_same_v<D, std::nullptr_t>)
+        return SCAST(const void *, nullptr);
+    else if constexpr (std::is_same_v<D, float>)
+        return SCAST(double, v);
+    else if constexpr (std::is_arithmetic_v<D>)
+        return SCAST(D, v);
+    else if constexpr (std::is_pointer_v<D>)
+    {
+        using P = std::remove_cv_t<std::remove_pointer_t<D>>;
+        if constexpr (std::is_same_v<P, char> || std::is_same_v<P, char8_t>)
+            return RCAST(const char *, SCAST(const P *, v)); // bytes are copied; must end in '\0'
+        else if constexpr (std::is_same_v<P, wchar_t> || std::is_same_v<P, char16_t> ||
+                           std::is_same_v<P, char32_t> || std::is_same_v<P, unsigned char> ||
+                           std::is_same_v<P, signed char>)
+            static_assert(DEPENDENT_FALSE<T>,
+                          "Logger: ambiguous pointer. Cast to const char * to copy a "
+                          "string, or to const void * to log the address.");
+        else
+            return RCAST(const void *, RCAST(uintptr_t, v));
+    }
+    else
+        static_assert(DEPENDENT_FALSE<T>, "Logger: unsupported argument type. Pass a C string "
+                                          "(RCAST(const char *, s.data())) or a scalar (until M5).");
+}
+
+template <typename T>
+inline uint32_t measure_slot(T v, ArgInfo &info)
+{
+    if constexpr (std::is_same_v<T, const char *>)
+    {
+        if (!v)
+        {
+            return SLOT_SIZE;
+        }
+        info.is_string = true;
+        info.len = SCAST(uint32_t, strnlen(v, MAX_RECORD_SIZE));
+        return string_slot_size(info.len);
+    }
+    else
+    {
+        static_assert(sizeof(T) <= SLOT_SIZE);
+        return SLOT_SIZE;
+    }
+}
+
+template <typename T>
+inline uint8_t *write_slot(uint8_t *dst, T v, const ArgInfo &info)
+{
+    if constexpr (std::is_same_v<T, const char *>)
+    {
+        const uint32_t len = v ? info.len : NULL_STRING;
+        std::memcpy(dst, &len, sizeof(len));
+        if (!v)
+        {
+            return dst + SLOT_SIZE;
+        }
+        uint8_t *bytes = dst + sizeof(len);
+        std::memcpy(bytes, v, len);
+        bytes[len] = '\0';
+        if (info.cut)
+        {
+            std::memcpy(bytes + len - 3, "...", 3);
+        }
+        return dst + string_slot_size(len);
+    }
+    else
+    {
+        std::memcpy(dst, &v, sizeof(v));
+        return dst + SLOT_SIZE;
+    }
+}
+
+template <typename T>
+inline T read_slot(const uint8_t *&p)
+{
+    if constexpr (std::is_same_v<T, const char *>)
+    {
+        uint32_t len;
+        std::memcpy(&len, p, sizeof(len));
+        if (len == NULL_STRING)
+        {
+            p += SLOT_SIZE;
+            return "(null)";
+        }
+        const char *s = RCAST(const char *, p + sizeof(len)); // the ring keeps it alive until formatted
+        p += string_slot_size(len);
+        return s;
+    }
+    else
+    {
+        T v;
+        std::memcpy(&v, p, sizeof(v));
+        p += SLOT_SIZE;
+        return v;
+    }
+}
+
+// One instantiation per argument-type list, so the ring needs no type tags.
+template <typename... A>
+int decode(const LogSite &site, [[maybe_unused]] const uint8_t *args, char *out, uint32_t cap)
+{
+    std::tuple<A...> values{read_slot<A>(args)...}; // braces: left to right
+    return std::apply([&](const A &...v) { return format_args(out, cap, site.fmt, v...); }, values);
+}
+
+template <typename... A>
+inline void write_record(const LogSite &site, A... args)
+{
+    static_assert(sizeof...(A) <= MAX_LOG_ARGS, "Logger: too many arguments");
+    ArgInfo infos[sizeof...(A) + 1];
+    [[maybe_unused]] uint32_t idx = 0;
+    uint32_t size = sizeof(RecordHeader);
+    ((size += measure_slot(args, infos[idx++])), ...);
+    if (size > MAX_RECORD_SIZE) [[unlikely]]
+    {
+        size = fit_strings(infos, sizeof...(A), size);
+    }
+
+    RecordWriter writer;
+    const BeginResult result = begin_record(writer, site, &decode<A...>, size);
+    if (result == BeginResult::OK) [[likely]]
+    {
+        [[maybe_unused]] uint8_t *dst = writer.args;
+        idx = 0;
+        ((dst = write_slot(dst, args, infos[idx++])), ...);
+        commit_record(writer);
+    }
+    else if (result == BeginResult::FALLBACK)
+    {
+        write_sync(&site, args...);
+    }
+}
+
+// Rejects what is only safe while the caller is still running: %n (writes through a pointer) and
+// %.Ns / %.*s (the string may not end in '\0', but capture copies up to the '\0').
+consteval bool is_deferrable_format(const char *f)
+{
+    for (; *f; ++f)
+    {
+        if (*f != '%')
+        {
+            continue;
+        }
+        ++f;
+        bool has_precision = false;
+        while (*f == '-' || *f == '+' || *f == ' ' || *f == '#' || *f == '.' || *f == '*' || *f == 'h' ||
+               *f == 'l' || *f == 'L' || *f == 'q' || *f == 'j' || *f == 'z' || *f == 't' || *f == 'w' ||
+               *f == 'I' || (*f >= '0' && *f <= '9'))
+        {
+            has_precision = has_precision || *f == '.';
+            ++f;
+        }
+        if (*f == 'n' || (*f == 's' && has_precision))
+        {
+            return false;
+        }
+        if (*f == '\0')
+        {
+            break;
+        }
+    }
+    return true;
+}
+} // namespace detail
+
+inline bool is_enabled(LogSeverity s)
+{
+    return SCAST(uint8_t, s) >= detail::g_min_severity.load(std::memory_order_relaxed);
+}
 
 template <typename... Args>
-void write_log(LogSeverity severity, const char *channel, const char *file, uint32_t line,
-               const char *fmt, Args &&...args)
+void write_log(const LogSite &site, const Args &...args)
 {
-    LogEntry &e = g_log_buffer.entries_[g_log_buffer.head_ & (LOG_BUF_CAPACITY - 1)];
-
-    e = {
-        .channel_ = channel,
-        .file_ = file,
-        .line_ = line,
-        .severity_ = severity,
-    };
-
-    std::snprintf(e.msg_, MAX_LOG_MSG_LENGTH, fmt, std::forward<Args>(args)...);
-
-    ++g_log_buffer.head_;
-    if ((g_log_buffer.head_ - g_log_buffer.tail_) > LOG_BUF_CAPACITY)
-    {
-        ++g_log_buffer.tail_;
-    }
+    detail::write_record(site, detail::capture(args)...);
+}
+// Formats immediately (on the caller's stack) and panics. Used by LOG_FATAL and ENGINE_ASSERT.
+template <typename... Args>
+[[noreturn, gnu::cold]] void fail(const LogSite &site, const char *cond, const Args &...args)
+{
+    detail::fail_v(&site, cond, detail::to_vararg(args)...);
 }
 
-void print_log();
-
-void flush_log();
-
-inline const char *get_log_severity_string(LogSeverity severity)
+// Used by PRINT. Up to 4 KiB per call, longer output is truncated.
+template <typename... Args>
+void print(const char *fmt, const Args &...args)
 {
-    switch (severity)
-    {
-    case LogSeverity::TRACE_LEVEL:
-        return "TRACE";
-    case LogSeverity::INFO_LEVEL:
-        return "INFO";
-    case LogSeverity::DEBUG_LEVEL:
-        return "DEBUG";
-    case LogSeverity::WARN_LEVEL:
-        return "WARN";
-    case LogSeverity::ERROR_LEVEL:
-        return "ERROR";
-    case LogSeverity::FATAL_LEVEL:
-        return "FATAL";
-    }
-    return nullptr;
+    detail::print_v(fmt, detail::to_vararg(args)...);
 }
-
-struct ContextFieldPrinter
-{
-    char msg[MAX_LOG_MSG_LENGTH] = "";
-    uint32_t count = 0;
-    bool first = true;
-
-    template <typename Arg, typename... Fields>
-    void AddField(const char *fieldLabel, const Arg &val, Fields &&...fields)
-    {
-        AddField(fieldLabel, val);
-        AddField(std::forward<Fields>(fields)...);
-    }
-
-    template <typename Arg>
-    void AddField(const char *fieldLabel, const Arg &val)
-    {
-        uint32_t writeSize = 0;
-        if (first)
-        {
-            writeSize = std::snprintf(&msg[count], MAX_LOG_MSG_LENGTH - count, "%s = ", fieldLabel);
-        }
-        else
-        {
-            writeSize = std::snprintf(&msg[count], MAX_LOG_MSG_LENGTH - count, ", %s = ", fieldLabel);
-        }
-
-        count += writeSize;
-
-        if (count >= MAX_LOG_MSG_LENGTH)
-        {
-            count = MAX_LOG_MSG_LENGTH - 1;
-            return;
-        }
-
-        if constexpr (std::is_same_v<Arg, std::string> || std::is_same_v<Arg, std::string_view> ||
-                      std::is_convertible_v<Arg, const char *>)
-        {
-            writeSize = std::snprintf(&msg[count], MAX_LOG_MSG_LENGTH - count, "\"%s\"",
-                                      std::string(val).c_str());
-        }
-        else if constexpr (std::is_floating_point_v<Arg>)
-        {
-            writeSize =
-                std::snprintf(&msg[count], MAX_LOG_MSG_LENGTH - count, "%g", static_cast<double>(val));
-        }
-        else if constexpr (std::is_integral_v<Arg>)
-        {
-            writeSize = std::snprintf(&msg[count], MAX_LOG_MSG_LENGTH - count, "%lld",
-                                      static_cast<int64_t>(val));
-        }
-        else
-        {
-            // LOG_ASSERT_LOG_ERROR("<opaque>");
-        }
-
-        first = false;
-
-        count += writeSize;
-
-        if (count >= MAX_LOG_MSG_LENGTH)
-        {
-
-            count = MAX_LOG_MSG_LENGTH - 1;
-            return;
-        }
-    }
-
-    void Print() const
-    {
-        std::cout << "Context:\n" << msg << std::endl;
-    }
-};
-
-void show_fatal_mbox(const char *caption, const char *content);
 
 } // namespace Logger
-#define PRINT_LOG() Logger::print_log();
-#define FLUSH_LOG() Logger::flush_log();
 
-#define LOG_TRACE(channel, fmt, ...)                                                                    \
-    Logger::write_log(Logger::LogSeverity::TRACE_LEVEL, channel, __FILE__, __LINE__, fmt, ##__VA_ARGS__)
+// Deferred pipeline only: blocks until everything logged before the call is in the file. Not a
+// per-frame call; shutdown and panic already drain everything.
+#define FLUSH_LOG() Logger::flush()
 
-#define LOG_INFO(channel, fmt, ...)                                                                     \
-    Logger::write_log(Logger::LogSeverity::INFO_LEVEL, channel, __FILE__, __LINE__, fmt, ##__VA_ARGS__)
-
-#define LOG_DEBUG(channel, fmt, ...)                                                                    \
-    Logger::write_log(Logger::LogSeverity::DEBUG_LEVEL, channel, __FILE__, __LINE__, fmt, ##__VA_ARGS__)
-
-#define LOG_WARN(channel, fmt, ...)                                                                     \
-    Logger::write_log(Logger::LogSeverity::WARN_LEVEL, channel, __FILE__, __LINE__, fmt, ##__VA_ARGS__)
-
-#define LOG_ERROR(channel, fmt, ...)                                                                    \
-    Logger::write_log(Logger::LogSeverity::ERROR_LEVEL, channel, __FILE__, __LINE__, fmt, ##__VA_ARGS__)
-
-#define LOG_FATAL(channel, fmt, ...)                                                                    \
-    Logger::write_log(Logger::LogSeverity::FATAL_LEVEL, channel, __FILE__, __LINE__,                    \
-                      fmt, ##__VA_ARGS__);                                                              \
-    Logger::flush_log();                                                                                \
-    std::abort();
-
-#define LOG_FATAL_EX(channel, file, line, fmt, ...)                                                     \
-    Logger::write_log(Logger::LogSeverity::FATAL_LEVEL, channel, file, line, fmt, ##__VA_ARGS__);            \
-    Logger::flush_log();                                                                                \
-    std::abort();
-
-#define CONTEXT(...) [](Logger::ContextFieldPrinter &fp) { fp.AddField(__VA_ARGS__); }
-
-#define LOG_ASSERT(cond, msg, ...)                                                                      \
-    while (true)                                                                                        \
+#define VOID_LOG(sev, channel, fmt, ...)                                                                \
+    do                                                                                                  \
     {                                                                                                   \
-        if (cond)                                                                                       \
-            break;                                                                                      \
-        Logger::write_log(Logger::LogSeverity::ERROR_, "ASSERT", __FILE__, __LINE__,                    \
-                          msg, ##__VA_ARGS__);                                                          \
-        FLUSH_LOG();                                                                                    \
-        DEBUG_BREAK();                                                                                  \
-    }
+        if (false)                                                                                      \
+            Logger::check_format(fmt, ##__VA_ARGS__);                                                   \
+        static_assert(Logger::detail::is_deferrable_format(fmt),                                        \
+                      "Logger: %n and %.Ns cannot be deferred; copy into a char buffer first");         \
+        if (Logger::is_enabled(sev))                                                                    \
+        {                                                                                               \
+            static constexpr Logger::LogSite void_log_site_{Logger::Literal(fmt).p, __FILE__,           \
+                                                            Logger::Literal(channel).p, __LINE__, sev}; \
+            Logger::write_log(void_log_site_, ##__VA_ARGS__);                                           \
+        }                                                                                               \
+    } while (0)
+
+// Compiled-out level: checks the format, never evaluates the arguments.
+#define VOID_LOG_DISABLED(channel, fmt, ...)                                                            \
+    do                                                                                                  \
+    {                                                                                                   \
+        if (false)                                                                                      \
+            Logger::check_format(fmt, ##__VA_ARGS__);                                                   \
+        static_assert(Logger::detail::is_deferrable_format(fmt),                                        \
+                      "Logger: %n and %.Ns cannot be deferred; copy into a char buffer first");         \
+    } while (0)
+
+#ifdef VOID_DEBUG
+#define LOG_TRACE(channel, fmt, ...)                                                                    \
+    VOID_LOG(Logger::LogSeverity::TRACE_LEVEL, channel, fmt, ##__VA_ARGS__)
+#else
+#define LOG_TRACE(channel, fmt, ...) VOID_LOG_DISABLED(channel, fmt, ##__VA_ARGS__) // D16
+#endif
+#define LOG_DEBUG(channel, fmt, ...)                                                                    \
+    VOID_LOG(Logger::LogSeverity::DEBUG_LEVEL, channel, fmt, ##__VA_ARGS__)
+#define LOG_INFO(channel, fmt, ...)                                                                     \
+    VOID_LOG(Logger::LogSeverity::INFO_LEVEL, channel, fmt, ##__VA_ARGS__)
+#define LOG_WARN(channel, fmt, ...)                                                                     \
+    VOID_LOG(Logger::LogSeverity::WARN_LEVEL, channel, fmt, ##__VA_ARGS__)
+#define LOG_ERROR(channel, fmt, ...)                                                                    \
+    VOID_LOG(Logger::LogSeverity::ERROR_LEVEL, channel, fmt, ##__VA_ARGS__)
+
+// LOG_FATAL and ENGINE_ASSERT build the site as a temporary (no static), so they also work inside
+// constexpr functions. The success path of ENGINE_ASSERT is one branch.
+#define LOG_FATAL(channel, fmt, ...)                                                                    \
+    do                                                                                                  \
+    {                                                                                                   \
+        if (false)                                                                                      \
+            Logger::check_format(fmt, ##__VA_ARGS__);                                                   \
+        Logger::fail(Logger::LogSite{Logger::Literal(fmt).p, __FILE__, Logger::Literal(channel).p,      \
+                                     __LINE__, Logger::LogSeverity::FATAL_LEVEL},                       \
+                     nullptr, ##__VA_ARGS__);                                                           \
+    } while (0)
+
+// `file` and `line` come from the caller (e.g. std::source_location), so they need not be literals.
+#define LOG_FATAL_EX(channel, file, line, fmt, ...)                                                     \
+    do                                                                                                  \
+    {                                                                                                   \
+        if (false)                                                                                      \
+            Logger::check_format(fmt, ##__VA_ARGS__);                                                   \
+        Logger::fail(Logger::LogSite{Logger::Literal(fmt).p, (file), Logger::Literal(channel).p,        \
+                                     SCAST(uint32_t, line), Logger::LogSeverity::FATAL_LEVEL},          \
+                     nullptr, ##__VA_ARGS__);                                                           \
+    } while (0)
 
 #define ENGINE_ASSERT(cond, msg, ...)                                                                   \
     do                                                                                                  \
     {                                                                                                   \
-        if (cond)                                                                                       \
+        if (cond) [[likely]]                                                                            \
             break;                                                                                      \
-        FLUSH_LOG();                                                                                    \
-        char buffer[512];                                                                               \
-        std::snprintf(buffer, 512, msg, ##__VA_ARGS__);                                                 \
-        std::cerr << buffer << std::endl;                                                               \
-        DEBUG_BREAK();                                                                                  \
-        std::abort();                                                                                   \
+        if (false)                                                                                      \
+            Logger::check_format(msg, ##__VA_ARGS__);                                                   \
+        Logger::fail(Logger::LogSite{Logger::Literal(msg).p, __FILE__, "ASSERT", __LINE__,              \
+                                     Logger::LogSeverity::FATAL_LEVEL},                                 \
+                     #cond, ##__VA_ARGS__);                                                             \
     } while (0)
 
-#define LOG_ASSERT_CTX(cond, ctx, msg, ...)                                                             \
-    while (true)                                                                                        \
-    {                                                                                                   \
-        if (cond)                                                                                       \
-            break;                                                                                      \
-        Logger::write_log(Logger::LogSeverity::ERROR_, "ASSERT", __FILE__, __LINE__,                    \
-                          msg, ##__VA_ARGS__);                                                          \
-        Logger::ContextFieldPrinter fp;                                                                 \
-        ctx(fp);                                                                                        \
-        FLUSH_LOG();                                                                                    \
-        fp.Print();                                                                                     \
-        DEBUG_BREAK();                                                                                  \
-    }
-
-#ifdef VOID_WIN32
-#define ENGINE_ASSERT_WIN32(cond)                                                                       \
+// Immediate console output: printf semantics (no prefix, no newline added), written to stdout before
+// it returns. Bypasses the logger, so it is not in the log file and works before startup / after
+// shutdown. Debug prints only; use LOG_* for anything worth keeping.
+#define PRINT(fmt, ...)                                                                                 \
     do                                                                                                  \
     {                                                                                                   \
-        if (cond)                                                                                       \
-            break;                                                                                      \
-        DWORD error = GetLastError();                                                                   \
-        LPSTR message = nullptr;                                                                        \
-        FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |                    \
-                           FORMAT_MESSAGE_IGNORE_INSERTS,                                               \
-                       nullptr, error, 0, message, 0, nullptr);                                         \
-        std::cout << message << std::endl;                                                              \
-        FLUSH_LOG();                                                                                    \
-        LocalFree(message);                                                                             \
-        DEBUG_BREAK();                                                                                  \
-        std::abort();                                                                                   \
+        if (false)                                                                                      \
+            Logger::check_format(fmt, ##__VA_ARGS__);                                                   \
+        Logger::print(fmt, ##__VA_ARGS__);                                                              \
     } while (0)
-
-#endif // VOID_WIN32

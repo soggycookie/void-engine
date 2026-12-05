@@ -57,7 +57,8 @@ bool Application::startup()
     resource_path.init(vallocator_, 64);
     resource_path.assign(vallocator_, pwd);
     resource_path.append(vallocator_, u8"\\resource");
-    resource_system_.startup(resource_path.data());
+    // String is not NUL-terminated: pass it as a sized view, not as a C string
+    resource_system_.startup(StringView(resource_path));
 
     resource_path.destroy(vallocator_);
     pwd.destroy(vallocator_);

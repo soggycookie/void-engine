@@ -50,6 +50,11 @@ target_compile_definitions(${VOID_ENGINE_EXEC}
         $<$<CONFIG:Debug>:VOID_DEBUG>
 )
 
+# Logger call sites are printf-checked through Logger::check_format (docs/design/logger.md D10).
+if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    target_compile_options(${VOID_ENGINE_EXEC} PRIVATE -Werror=format)
+endif()
+
 
 if(WIN32)
 	file(GLOB_RECURSE VOID_ENGINE_PLATFORM_SRC_FILES CONFIGURE_DEPENDS

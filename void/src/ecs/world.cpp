@@ -430,7 +430,8 @@ bool World::would_create_cycle(EntityId eid, EntityId relation_id, EntityId targ
         {
             continue;
         }
-        const EntityRecord &r = entity_records_[cur];
+        // operator[] checks the full id (version included); cur is only the low part
+        const EntityRecord &r = entity_records_[entity_records_.get_full_id(cur)];
         if (!r.archetype)
         {
             continue;

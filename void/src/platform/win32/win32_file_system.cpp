@@ -11,7 +11,7 @@
 // Threads: async_read/cancel/is_pending/close run on main. One FS-owned IO thread sleeps in
 // GetQueuedCompletionStatusEx and turns each completion into a job; the job runs the user callback
 // on a worker, then releases the request slot. Nothing in the IO thread or the dispatch job touches
-// a Vallocator or the (unsynchronized) logger.
+// a Vallocator. Both may log.
 
 namespace VoidEngine::FS
 {
@@ -268,7 +268,8 @@ static void complete_request(const OVERLAPPED_ENTRY &entry)
     JobSystem::get().schedule(job, slot->priority);
 }
 
-static void io_thread_main()
+// Runs until the shutdown packet arrives or the port fails.
+static void run_io_loop()
 {
     for (;;)
     {
@@ -277,7 +278,8 @@ static void io_thread_main()
         // Sleeps in the kernel until a completion or the shutdown packet arrives.
         if (!GetQueuedCompletionStatusEx(g_ctx.iocp_, entries, IO_BATCH, &count, INFINITE, FALSE))
         {
-            // Port closed or invalid: exit rather than spin. Not logged: the logger is main-thread only.
+            // Port closed or invalid: exit rather than spin.
+            LOG_ERROR("FS", "IO thread stopped, the completion port failed (error %lu)!", GetLastError());
             return;
         }
 
@@ -296,6 +298,13 @@ static void io_thread_main()
             return;
         }
     }
+}
+
+static void io_thread_main()
+{
+    Logger::set_thread_name("fs-io");
+    run_io_loop();
+    Logger::unregister_thread();
 }
 
 // Waits until no slot reading `handle` is IN_FLIGHT, i.e. the IO thread has taken every completion
@@ -958,7 +967,8 @@ StringView get_file_ext(StringView path)
             break;
         }
     }
-    return nullptr;
+    // no extension: empty view
+    return StringView();
 }
 
 DynamicArray<DirectoryInfo> find_children(Arena &arena, StringView path)
